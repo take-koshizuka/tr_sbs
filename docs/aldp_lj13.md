@@ -160,13 +160,11 @@ runs were stopped by the time limit of the job, with the modifications at
 19,125 epochs and without them at 11,225 epochs; `max_outer_loops=77` and
 `max_outer_loops=45` end after 19,250 and 11,250 epochs.
 
-TR-SBS is evaluated at the checkpoint with the lowest mean energy of the
-generated samples during training, `loss_neg_avg_energy_best.pt` (the metric
-`loss/neg_avg_energy` is the mean energy, despite its name). For ASBS, the
-value in the paper was computed from the final checkpoint, `epoch_12500.pt`.
-The evaluation reports W2 after optimal relabeling and rigid alignment and W2
-between the energies, as mean and standard deviation over three trials of
-2,000 samples:
+The trainers keep the checkpoint with the lowest mean energy of the generated
+samples during training as `loss_neg_avg_energy_best.pt` (the metric
+`loss/neg_avg_energy` is the mean energy, despite its name). The evaluation
+reports W2 after optimal relabeling and rigid alignment and W2 between the
+energies, as mean and standard deviation over three trials of 2,000 samples:
 
 ```bash
 uv run python -m tr_asbs.experiment.eval_lj_paper_protocol \

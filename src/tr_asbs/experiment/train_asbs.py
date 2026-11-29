@@ -106,6 +106,8 @@ class ASBSModule:
             fabric_overrides["strategy"] = DDPStrategy(find_unused_parameters=True)
         self.fabric = hydra.utils.instantiate(cfg.fabric, **fabric_overrides)
         self.fabric.launch()
+        # the random part of group_id differs between processes; all use rank 0's
+        self.group_id = self.fabric.broadcast(self.group_id, src=0)
         self.rank_seed = cfg.seed ^ self.fabric.global_rank
         seed_everything(self.rank_seed, workers=False)
 
@@ -858,27 +860,35 @@ class ASBSModule:
             
             integrator = hydra.utils.instantiate(self.cfg.integrator, sde=self.sde)
             data_0 = self.source.sample((self.cfg.eval_samples_final,))
-            integral_results = integrator.run_with_logweights(
-                integrator=integrator,
-                prior_log_prob_fn=self.source.log_prob,
-                target_log_prob_fn=self.potential.log_prob,
+            run_kwargs = dict(
                 initial_data=data_0,
                 center_every_step=self.potential.is_mean_free,
                 zero_last_step_noise=False,
                 return_trajectory=False,
                 progress_bar=(self.fabric.global_rank == 0) and self.cfg.progress_bar,
             )
-            data_1 = integral_results["data_1"]
+            # The path weights need the corrector as backward process, which the
+            # SDE has only with corrector_matching_mode=full.
+            if self.use_full_corrector_matching:
+                integral_results = integrator.run_with_logweights(
+                    integrator=integrator,
+                    prior_log_prob_fn=self.source.log_prob,
+                    target_log_prob_fn=self.potential.log_prob,
+                    **run_kwargs,
+                )
+                data_1 = integral_results["data_1"]
+            else:
+                data_1 = integrator.run(**run_kwargs)
             self.save_final_samples(data_0, data_1, name=f"best_{name}")
             results = {
                 "data_0": data_0,
                 "data_1": data_1,
-                "log_Ph_Pref": integral_results["log_Ph_Pref"],
                 'predict_drift_fn': self.sde.drift,
             }
-            
+
             logs = self.potential.log_details(results, visualize=True)
-            logs["eval/raw_path_ess"] = compute_raw_path_ess(results["log_Ph_Pref"])
+            if self.use_full_corrector_matching:
+                logs["eval/raw_path_ess"] = compute_raw_path_ess(integral_results["log_Ph_Pref"])
             
             if self.fabric.global_rank == 0 and wandb.run is not None:
                 for key, value in logs.items():

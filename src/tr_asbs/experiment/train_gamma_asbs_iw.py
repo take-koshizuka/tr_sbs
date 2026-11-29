@@ -225,6 +225,8 @@ class GammaASBSModule:
             fabric_overrides["strategy"] = DDPStrategy(find_unused_parameters=True)
         self.fabric = hydra.utils.instantiate(cfg.fabric, **fabric_overrides)
         self.fabric.launch()
+        # the random part of group_id differs between processes; all use rank 0's
+        self.group_id = self.fabric.broadcast(self.group_id, src=0)
         self.rank_seed = cfg.seed ^ self.fabric.global_rank
         seed_everything(self.rank_seed, workers=False)
 

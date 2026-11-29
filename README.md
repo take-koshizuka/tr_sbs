@@ -83,7 +83,7 @@ Other target presets include:
 | Many-well | `mw5`, `mw5_delta` | None |
 | Lennard–Jones | `lj13`, `lj38`, `lj55` | Reference samples for LJ13/LJ55 |
 | Morse | `morse13_asbs`, `morse13_ce_fast`, `morse13_ce_mlp` | None; no equilibrium reference |
-| Alanine dipeptide, internal coordinates | `ad_ic_gamma_asbs`, `ad_ic_reference` | ALDP trajectory |
+| Alanine dipeptide, internal coordinates | `ad_ic_gamma_asbs`, `ad_ic_reference`, `ad_ic_paper` | ALDP trajectory |
 | Alanine dipeptide, Cartesian atomic backend | `ala2_gamma_asbs_iw` | Topology, pretraining and evaluation trajectories; `molecular` + `chem` |
 | Alanine dipeptide, flattened Cartesian backend | `ala2_mlp_gamma_asbs_iw` | Same molecular assets; `molecular` + `chem` |
 
@@ -122,6 +122,20 @@ This comparison uses a common score-free FourierMLP backbone and fixed GMM
 targets. Path-step counts and training budgets differ across methods; the
 report does not establish equal-compute performance.
 
+## Reproduce the alanine dipeptide and LJ-13 runs
+
+The preset `ad_ic_paper` contains the settings of the paper's alanine
+dipeptide runs of TR-SBS and ASBS:
+
+```bash
+uv run python -m tr_asbs.train --method tr-sbs --experiment ad_ic_paper \
+  seed=0 name=aldp_tr_sbs root=/path/to/results
+```
+
+See [alanine dipeptide and LJ-13 runs](docs/aldp_lj13.md) for the data, all
+runs (including the resumed and clipped ASBS runs and LJ-13), and the
+evaluation protocol.
+
 ## Repository layout
 
 - `src/tr_asbs/`: training, samplers, targets, models, evaluation, and Hydra configurations.
@@ -130,6 +144,7 @@ report does not establish equal-compute performance.
 - `reports/gmm_scorefree_six_methods/`: frozen GMM summaries and figures.
 - `docs/methods.md`: method names and historical entrypoint mapping.
 - `docs/reproducibility.md`: data, output provenance, and comparison requirements.
+- `docs/aldp_lj13.md`: settings, commands, and evaluation of the alanine dipeptide and LJ-13 runs.
 
 Research extensions, development notes, and historical configurations are
 retained when needed to interpret existing results. Alanine chart/reference

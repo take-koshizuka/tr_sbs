@@ -12,6 +12,7 @@ import hydra
 import torch
 
 import os
+import shutil
 import numpy as np
 import wandb
 from lightning.fabric import seed_everything
@@ -29,6 +30,7 @@ from tr_asbs.process.sde import ControlledSDE, ControlledFBSDE
 from tr_asbs.utils.training import EMA, TrainingCurriculum, copy_model
 from tr_asbs.utils.helper import Checkpointer, CheckpointConfig, JointMetricDivergenceStopper
 from tr_asbs.utils.eval_logweight import compute_raw_path_ess
+from tr_asbs.utils.stability import all_ranks_finite, clip_per_sample_norm
 
 import time
 
@@ -74,7 +76,11 @@ class ASBSModule:
         super().__init__()
         self.cfg = cfg
         random_hash = uuid.uuid4().hex[:8]
-        self.group_id = str(stable_group_id(cfg, exclude=("name"))) + f"{random_hash}"
+        # An explicit checkpoint_group_id reuses an existing checkpoint directory
+        # (with resume=true); otherwise every launch gets a fresh directory.
+        self.group_id = getattr(cfg, "checkpoint_group_id", None) or (
+            str(stable_group_id(cfg, exclude=("name"))) + f"{random_hash}"
+        )
         logger_target = str(getattr(cfg.fabric.loggers, "_target_", "")).lower()
         if "wandb" in logger_target and "group" in cfg.fabric.loggers:
             cfg.fabric.loggers.group = stable_group_id(cfg)
@@ -91,7 +97,14 @@ class ASBSModule:
             self.corrector_matching_step = self.corrector_last_matching_step
         
         # Lightning fabric setup
-        self.fabric = hydra.utils.instantiate(cfg.fabric, loggers=wandb_logger)
+        fabric_overrides = {"loggers": wandb_logger}
+        if cfg.fabric.get("devices", 1) not in (1, "1") and cfg.fabric.get("strategy", "auto") == "auto":
+            # As in train_gamma_asbs_iw: not every parameter receives a gradient in
+            # every step, which breaks DDP's default assumption once devices > 1.
+            from lightning.fabric.strategies import DDPStrategy
+
+            fabric_overrides["strategy"] = DDPStrategy(find_unused_parameters=True)
+        self.fabric = hydra.utils.instantiate(cfg.fabric, **fabric_overrides)
         self.fabric.launch()
         self.rank_seed = cfg.seed ^ self.fabric.global_rank
         seed_everything(self.rank_seed, workers=False)
@@ -114,6 +127,8 @@ class ASBSModule:
 
             # Process and integration
             self.source = hydra.utils.instantiate(cfg.source, device=self.fabric.device)
+            if hasattr(self.source, "setup"):  # e.g. tr_asbs.process.torsion_prior
+                self.source.setup(self.potential)
             self.base_sde = hydra.utils.instantiate(cfg.base_sde, is_mean_free=self.potential.is_mean_free)
             
             if self.use_full_corrector_matching:
@@ -179,7 +194,8 @@ class ASBSModule:
         self.ones_tensor = self.fabric.to_device(torch.ones(self.cfg.train_batch_size))
         self.divergence_stopper = JointMetricDivergenceStopper(self.cfg.divergence_early_stop)
         self.early_stop_requested = False
-        
+        self._buffer_energy_dropped, self._buffer_energy_seen = 0, 0
+
         ############################################################################
         self.ckpts = {}
         self.checkpoint_directory = Path(self.cfg.checkpoint_directory) / self.group_id
@@ -247,6 +263,8 @@ class ASBSModule:
                         wandb.run.summary["early_stop/triggered"] = True
                         wandb.run.summary["early_stop/epoch"] = int(self.current_epoch)
                         wandb.run.summary["early_stop/reason"] = self.divergence_stopper.reason
+            if self.current_epoch > 0 and self.current_epoch % self.cfg.save_checkpoint_interval_epoch == 0:
+                self.save_checkpoint(periodic=True)
             if self.early_stop_requested:
                 break
             
@@ -347,8 +365,27 @@ class ASBSModule:
             
             if hasattr(self.potential, "filter_samples"):
                 ind = self.potential.filter_samples(data_1)
-                data_0 = data_0[ind]
-                data_1 = data_1[ind]
+                populate_data = {k: v[ind] for k, v in populate_data.items()}
+                data_0, data_1 = populate_data["data_0"], populate_data["data_1"]
+
+            # Samples with a non-finite or very high energy give extreme
+            # regression targets; buffer_energy_max drops them.
+            energy_max = getattr(self.cfg, "buffer_energy_max", None)
+            if energy_max is not None and data_1.shape[0] > 0:
+                energy = self.potential.eval(data_1).reshape(-1)
+                keep = torch.isfinite(energy) & (energy <= energy_max)
+                self._buffer_energy_dropped += int((~keep).sum())
+                self._buffer_energy_seen += int(keep.numel())
+                populate_data = {k: v[keep] for k, v in populate_data.items()}
+                data_0, data_1 = populate_data["data_0"], populate_data["data_1"]
+
+            if data_1.shape[0] == 0:
+                print(
+                    f"[populate] epoch {self.current_epoch}, rank {self.fabric.global_rank}: "
+                    "all samples of a batch were filtered out, batch skipped",
+                    flush=True,
+                )
+                continue
 
             # Add terminal cost if the next task is adjoint matching
             if current_task.name == "adjoint_matching":
@@ -403,7 +440,16 @@ class ASBSModule:
             )
             # Restore the training state of the models
             self.fabric.barrier()
-        
+
+        if (
+            getattr(self.cfg, "buffer_energy_max", None) is not None
+            and self.global_step % self.cfg.log_loss_interval_step == 0
+        ):
+            # cumulative share of samples dropped by the energy filter, mean over ranks
+            frac = torch.tensor(self._buffer_energy_dropped / max(self._buffer_energy_seen, 1))
+            frac = self.fabric.all_reduce(self.fabric.to_device(frac), reduce_op="mean")
+            self.fabric.log("train/buffer_energy_dropped_frac", frac, step=self.global_step)
+
         self.controller.train(controller_training_state)
         self.corrector.train(corrector_training_state)
 
@@ -483,8 +529,8 @@ class ASBSModule:
             scheduler_step = hasattr(self, "corrector_scheduler")
             if scheduler_step:
                 scheduler = self.corrector_scheduler
-        
-        if not torch.isfinite(loss):
+
+        if not all_ranks_finite(self.fabric, loss):
             return False
 
         # Perform the optimizer step
@@ -544,6 +590,9 @@ class ASBSModule:
         loss = (control + terminal_cost).pow(2).mean()
         return loss
 
+    def _clip_corrector_target(self, target: torch.Tensor) -> torch.Tensor:
+        return clip_per_sample_norm(target, getattr(self.cfg, "corrector_target_clip_val", None))
+
     def corrector_last_matching_step(self, batch) -> torch.Tensor:
         """Perform a single step of the corrector matching and return the loss.
         Equation 15 in the ASBS paper."""
@@ -556,7 +605,9 @@ class ASBSModule:
         correction = self.corrector(time_1, data_1)
 
         # Compute the target score: ∇_{X_1} log p^base(X_1 | X_0)
-        score = self.base_sde.cond_score_t0(time=time_1, data_0=data_0, data_t=data_1)
+        score = self._clip_corrector_target(
+            self.base_sde.cond_score_t0(time=time_1, data_0=data_0, data_t=data_1)
+        )
 
         # Compute the MSE loss, averaged over all atoms and dimensions
         loss = (correction - score).pow(2).mean()
@@ -577,8 +628,8 @@ class ASBSModule:
         )
 
         h_t = self.corrector(time, data_t)
-        score_t = self.base_sde.cond_score_t0(
-            time=time, data_0=data_0, data_t=data_t
+        score_t = self._clip_corrector_target(
+            self.base_sde.cond_score_t0(time=time, data_0=data_0, data_t=data_t)
         )
 
         coef_t = (
@@ -599,8 +650,8 @@ class ASBSModule:
         time_1 = self.ones_tensor
         h_1 = self.corrector(time_1, data_1)
 
-        score_1 = self.base_sde.cond_score_t0(
-            time=time_1, data_0=data_0, data_t=data_1
+        score_1 = self._clip_corrector_target(
+            self.base_sde.cond_score_t0(time=time_1, data_0=data_0, data_t=data_1)
         )
 
         loss_1 = (
@@ -644,19 +695,31 @@ class ASBSModule:
         checkpoint_directory = Path(self.checkpoint_directory)
         if not checkpoint_directory.exists():
             return
-        checkpoint_files = list(checkpoint_directory.glob("*.pt"))
-        if checkpoint_files:
-            checkpoint_path = max(checkpoint_files, key=lambda p: p.stat().st_mtime)
+        # The best-metric checkpoints ({tag}.pt) store only the SDE weights and
+        # cannot be resumed from.
+        checkpoint_path = checkpoint_directory / "latest.pt"
+        if not checkpoint_path.exists():
+            epoch_files = list(checkpoint_directory.glob("epoch_*.pt"))
+            checkpoint_path = max(epoch_files, key=lambda p: p.stat().st_mtime) if epoch_files else None
+        if checkpoint_path is not None:
             remainder = self.fabric.load(checkpoint_path, state)
             self.global_step = remainder.pop("global_step")
             self.current_epoch = remainder.pop("current_epoch")
+            print(f"[resume] continuing at epoch {self.current_epoch}", flush=True)
 
-    def save_checkpoint(self):
-        """Save the current state of the model and optimizer to a checkpoint."""
+    def save_checkpoint(self, periodic: bool = False):
+        """Save the current state of the model and optimizer to a checkpoint.
+
+        periodic=True overwrites latest.pt, which resume=true continues from. With
+        keep_periodic_checkpoints=true, a copy of each periodic checkpoint is also
+        kept in periodic/epoch_XXXXXX.pt, e.g. to resume from or evaluate an earlier
+        stage of training.
+        """
         checkpoint_directory = Path(self.checkpoint_directory)
         if not checkpoint_directory.exists():
             checkpoint_directory.mkdir(parents=True, exist_ok=True)
-        checkpoint_path = checkpoint_directory / f"epoch_{self.current_epoch:04d}.pt"
+        filename = "latest.pt" if periodic else f"epoch_{self.current_epoch:04d}.pt"
+        checkpoint_path = checkpoint_directory / filename
         state = {
             "controller": self.controller,
             "corrector": self.corrector,
@@ -665,8 +728,20 @@ class ASBSModule:
             "global_step": self.global_step,
             "current_epoch": self.current_epoch,
         }
-        self.fabric.save(checkpoint_path, state)
-        
+        # latest.pt is written to a temporary file and renamed, so that an
+        # interrupted write never leaves a truncated checkpoint behind.
+        save_path = checkpoint_path.with_name(checkpoint_path.name + ".tmp") if periodic else checkpoint_path
+        self.fabric.save(save_path, state)
+        if periodic and self.fabric.global_rank == 0:
+            os.replace(save_path, checkpoint_path)
+            if getattr(self.cfg, "keep_periodic_checkpoints", False):
+                (checkpoint_directory / "periodic").mkdir(exist_ok=True)
+                shutil.copyfile(
+                    checkpoint_path,
+                    checkpoint_directory / "periodic" / f"epoch_{self.current_epoch:06d}.pt",
+                )
+        self.fabric.barrier()
+
     def log_details(self, step, visualize=False, eval_samples=None):
         visualize = visualize or self.cfg.visualize
         eval_samples = eval_samples if eval_samples is not None else self.cfg.eval_samples

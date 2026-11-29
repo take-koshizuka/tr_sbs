@@ -63,6 +63,23 @@ gamma_floor: 0.0
 # from two different (u, h) snapshots (see train_gamma_asbs_iw.py's
 # inner_loop_u for the exact rationale).
 clear_adjoint_buffer_per_outer_loop: false
+
+# Opt-in safeguards (the defaults preserve existing behavior), used for the
+# alanine dipeptide runs of the paper (docs/aldp_lj13.md):
+# - filter_buffer_samples (train_gamma_asbs_iw): drop samples rejected by the
+#   potential's filter_samples (wrong chirality) before they enter a buffer, as
+#   train_asbs always does;
+# - buffer_energy_max (train_asbs, train_gamma_asbs_iw): drop samples with a
+#   non-finite energy or an energy above this value before they enter a buffer;
+# - corrector_target_clip_val (train_asbs, train_gamma_asbs_iw): clip the
+#   per-sample norm of the corrector's regression target.
+filter_buffer_samples: false
+buffer_energy_max: null
+corrector_target_clip_val: null
+# train_asbs: keep a copy of every periodic checkpoint (periodic/epoch_*.pt,
+# every save_checkpoint_interval_epoch epochs), e.g. to resume from an earlier
+# stage of training.
+keep_periodic_checkpoints: false
 bc_loss_weight: legacy
 fc_loss_mode: cross_entropy
 fc_loss_weight: legacy

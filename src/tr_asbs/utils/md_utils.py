@@ -200,9 +200,19 @@ def plot_marginal_group_AD(gen_hists, ref_hists, title: str = None) -> dict:
     return {key: wandb.Image(PIL_im)}
 
 def plot_energy_hist(gen_energies, ref_energies, title: str = None) -> dict:
+    # Shared bins over the reference range (with a margin). Generated energies
+    # outside it (e.g. at the energy cap after a collapse of the sampler) are clipped
+    # to the edges, so that extreme or non-finite values cannot break the binning.
+    ref = np.asarray(ref_energies, dtype=np.float64)
+    gen = np.asarray(gen_energies, dtype=np.float64)
+    ref, gen = ref[np.isfinite(ref)], gen[np.isfinite(gen)]
+    lo, hi = np.percentile(ref, [0.5, 99.5]) if len(ref) else (0.0, 1.0)
+    pad = max(hi - lo, 1.0) * 0.5
+    bins = np.linspace(lo - pad, hi + pad, 31)
     fig, ax = plt.subplots(figsize=(4, 4))
-    ax.hist(ref_energies, bins=30, alpha=0.5, label='ref', color='blue', density=True)
-    ax.hist(gen_energies, bins=30, alpha=0.5, label='gen', color='orange', density=True)
+    ax.hist(ref, bins=bins, alpha=0.5, label='ref', color='blue', density=True)
+    if len(gen):
+        ax.hist(np.clip(gen, bins[0], bins[-1]), bins=bins, alpha=0.5, label='gen', color='orange', density=True)
     ax.legend()
     
     PIL_im = fig2img(fig)

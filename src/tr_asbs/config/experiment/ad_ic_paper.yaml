@@ -1,0 +1,157 @@
+# @package _global_
+# Alanine dipeptide in internal coordinates: the settings of the TR-SBS and ASBS
+# runs of the paper (Section 4.3, Appendices B.4 and C.6); see docs/aldp_lj13.md
+# for the commands. The same preset serves both methods:
+#   python -m tr_asbs.train --method tr-sbs --experiment ad_ic_paper ...
+#   python -m tr_asbs.train --method asbs --experiment ad_ic_paper ...
+# The ASBS trainer ignores the TR-SBS settings (trust region, gamma floor,
+# anchor, importance-weight clip, dual-problem sample sizes).
+name: ad_ic_paper
+fabric:
+  devices: 4  # data-parallel on 4 GPUs; buffers and batch sizes below are per GPU
+  loggers:
+    tags: [ad_ic_paper]
+
+seed: 0
+compile: false
+
+################################################################################
+# Target
+################################################################################
+# The internal-coordinate transform is calibrated on all 10^6 frames of the MD
+# trajectory val.h5 (Stimper et al., 2022, doi:10.5281/zenodo.6993124), and the
+# same frames serve as reference samples.
+potential:
+  _target_: tr_asbs.potential.alanine_dipeptide_energy.AlanineDipeptideEnergyIC
+  dim: 60  # native internal coordinates; the Cartesian dimension is 66
+  transform_data_path: "./data/alanine_dipeptide/val.h5"
+  transform_max_frames: null
+  transform_stride: 1
+  transform_offset: 0
+  ref_samples_path: "./data/alanine_dipeptide/val.h5"
+  reference_max_frames: null
+  reference_stride: 1
+  reference_offset: 0
+  # Samples with D-chirality (sign of the signed volume at C-alpha) are
+  # discarded before they enter the buffers, for both methods.
+  chirality_filter: signed_volume
+filter_buffer_samples: true  # importance-weighted trainer; ASBS always filters
+
+ic_dim: 60
+
+################################################################################
+# TR-SBS: trust region and its two modifications (Appendix B.4)
+################################################################################
+gamma: 1.0
+gamma_schedule: trust_region
+trust_region_bound: 0.2  # epsilon
+gamma_floor: 0.05  # gamma_i >= 0.05
+per_time_anchor_target: true  # anchor u_i(X_t, t) instead of u_i(X_T, T)
+iw_clip_value: 10
+num_samples_for_dual_loss: [500, 20]  # N_state per GPU, N_path
+
+################################################################################
+# Training
+################################################################################
+max_outer_loops: 40
+adjoint_matching_epochs: 2000
+corrector_matching_epochs: 1000
+steps_per_epoch: 100
+train_batch_size: 500
+inference_batch_size: 1000
+monitor_values: ["loss/neg_avg_energy"]
+# ASBS: corrector matching at t = T only, as in Liu et al. (2025). The TR-SBS
+# trainer always matches at a random time t and at t = T.
+corrector_matching_mode: last
+
+################################################################################
+# Logging
+################################################################################
+log_detail_interval_epoch: 500
+save_checkpoint_interval_epoch: 500  # ASBS: latest.pt, resumable with resume=true
+
+################################################################################
+# Models
+################################################################################
+controller:
+  _target_: tr_asbs.model.mlp.FourierMLP
+  dim: ${ic_dim}
+  num_layers: 8
+  channels: 256
+  clip_norm: 100.0
+
+corrector:
+  _target_: tr_asbs.model.mlp.FourierMLP
+  dim: ${ic_dim}
+  num_layers: 8
+  channels: 256
+  clip_norm: 100.0
+
+################################################################################
+# Optimization
+################################################################################
+controller_optimizer:
+  _target_: torch.optim.Adam
+  lr: 1e-4
+  weight_decay: 0.0
+
+corrector_optimizer:
+  _target_: torch.optim.Adam
+  lr: 1e-4
+  weight_decay: 0.0
+
+gradient_clip_val: 100.0
+
+################################################################################
+# Buffers (per GPU)
+################################################################################
+adjoint_buffer:
+  _target_: tr_asbs.data.buffer.BatchBuffer
+  max_size: 40000
+
+corrector_buffer:
+  _target_: tr_asbs.data.buffer.BatchBuffer
+  max_size: 40000
+
+initial_buffer_samples: 1000
+buffer_samples_per_epoch: 1000
+log_buffer_energy: true
+log_buffer_grad_norm: true
+
+################################################################################
+# Prior, process and integration
+################################################################################
+# (1 - w) N(0, I) + w rho_phi with w = 0.02: in rho_phi, the Gaussian component
+# along a rigid rotation about phi is replaced by a uniform distribution over one
+# full turn of phi, cut at phi = 2.2.
+source:
+  _target_: tr_asbs.process.torsion_prior.TorsionMixturePrior
+  dim: ${ic_dim}
+  scale: 1.0
+  torsions: [phi]
+  cuts: [2.2]
+  weight: 0.02
+
+base_sde:
+  _target_: tr_asbs.process.sde.VESDE
+  sigma_min: 0.001
+  sigma_max: 0.5
+
+integrator:
+  _target_: tr_asbs.process.integrator.ExponentialIntegrator
+  timesteps:
+    _target_: tr_asbs.process.integrator.get_timesteps
+    t0: 0.0
+    t1: 1.0
+    steps: 200
+    rescale_t: null
+
+################################################################################
+# Terminal cost
+################################################################################
+terminal_cost:
+  _target_: tr_asbs.process.terminal_cost.ASBSTerminalCost
+  grad_clip_val: 100.0  # norm clip of the energy gradient in the terminal cost
+
+E_max: 10000.0
+visualize: true

@@ -11,7 +11,11 @@ from hydra import compose, initialize_config_dir
 
 from tr_asbs.process.torsion_prior import TorsionMixturePrior, TorsionUniformPrior
 from tr_asbs.train import build_dispatch
-from tr_asbs.utils.stability import all_ranks_finite, clip_per_sample_norm
+from tr_asbs.utils.stability import (
+    all_ranks_finite,
+    all_ranks_have_samples,
+    clip_per_sample_norm,
+)
 
 CONFIG = Path(__file__).resolve().parents[1] / "src/tr_asbs/config"
 
@@ -92,10 +96,24 @@ def test_clip_per_sample_norm():
     assert clip_per_sample_norm(x, None) is x
 
 
-def test_all_ranks_finite_on_one_rank():
-    fabric = SimpleNamespace(world_size=1)
+def test_joint_decisions_on_one_rank(capsys):
+    fabric = SimpleNamespace(world_size=1, global_rank=0, device="cpu")
     assert all_ranks_finite(fabric, torch.tensor(1.0))
     assert not all_ranks_finite(fabric, torch.tensor(float("nan")))
+    assert all_ranks_have_samples(fabric, [1], epoch=3)
+    assert not all_ranks_have_samples(fabric, [], epoch=3)
+    assert "epoch 3: a buffer is empty" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("experiment", "mode"),
+    [("lj13_asbs_fast", "last"), ("gmm_mode", "full"), ("ad_ic_paper", "last")],
+)
+def test_asbs_corrector_matching_defaults_to_last(experiment, mode):
+    # presets that set corrector_matching_mode: full keep it
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG)):
+        cfg = compose(config_name="train", overrides=[f"experiment={experiment}"])
+    assert cfg.corrector_matching_mode == mode
 
 
 def test_buffer_filters_of_the_importance_weighted_trainer_are_opt_in():

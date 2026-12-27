@@ -30,7 +30,12 @@ from tr_asbs.process.sde import ControlledSDE, ControlledFBSDE
 from tr_asbs.utils.training import EMA, TrainingCurriculum, copy_model
 from tr_asbs.utils.helper import Checkpointer, CheckpointConfig, JointMetricDivergenceStopper
 from tr_asbs.utils.eval_logweight import compute_raw_path_ess
-from tr_asbs.utils.stability import all_ranks_finite, clip_per_sample_norm
+from tr_asbs.utils.stability import (
+    all_ranks_agree,
+    all_ranks_finite,
+    all_ranks_have_samples,
+    clip_per_sample_norm,
+)
 
 import time
 
@@ -89,11 +94,13 @@ class ASBSModule:
         full_cfg = OmegaConf.to_container(cfg, resolve=True)
         wandb_logger.log_hyperparams(full_cfg)
         
-        if ("corrector_matching_mode" in cfg) and (cfg.corrector_matching_mode == "full"):
-            self.use_full_corrector_matching = True
+        corrector_matching_mode = getattr(cfg, "corrector_matching_mode", "last")
+        if corrector_matching_mode not in ("last", "full"):
+            raise ValueError("corrector_matching_mode must be last or full")
+        self.use_full_corrector_matching = corrector_matching_mode == "full"
+        if self.use_full_corrector_matching:
             self.corrector_matching_step = self.corrector_full_matching_step
         else:
-            self.use_full_corrector_matching = False
             self.corrector_matching_step = self.corrector_last_matching_step
         
         # Lightning fabric setup
@@ -206,7 +213,7 @@ class ASBSModule:
             name_safe = name.replace("/", "_")
             self.ckpts[name_safe] = Checkpointer(
                 CheckpointConfig(
-                    enable=True,
+                    enable=self.fabric.global_rank == 0,  # all ranks share the directory
                     checkpoint_dir=self.checkpoint_directory,
                     filename_fmt="{tag}.pt",
                     mode=str(self.cfg.monitor_modes.get(name, "min")),
@@ -289,9 +296,11 @@ class ASBSModule:
             self.current_epoch += 1
                 
             prev_task = current_task
-        
-        self.log_final()
+
+        # The final checkpoint is saved before log_final, which evaluates the best
+        # checkpoints by loading their weights.
         self.save_checkpoint()
+        self.log_final()
         
     ############################################################################
     # Buffer and dataloader management
@@ -405,8 +414,11 @@ class ASBSModule:
                 
             buffer.extend(**populate_data)
 
+        # The statistics need samples on every rank (they are reduced across ranks).
+        buffers_nonempty = all_ranks_agree(self.fabric, len(buffer) > 0)
+
         # Log the buffer statistics
-        if current_task.name == "adjoint_matching":
+        if current_task.name == "adjoint_matching" and buffers_nonempty:
             # Log buffer median energy
             if self.global_step % self.cfg.log_loss_interval_step == 0:
                 if self.cfg.log_buffer_energy:
@@ -489,6 +501,9 @@ class ASBSModule:
             dataset = self.adjoint_buffer
         elif current_task.name == "corrector_matching":
             dataset = self.corrector_buffer
+        # No batches on any rank if a buffer is empty (e.g. after filtering)
+        if not all_ranks_have_samples(self.fabric, dataset, self.current_epoch):
+            return []
 
         # Create a sampler for the dataset
         # NOTE: Not using distributed sampler for now, since we have a separate buffer
@@ -772,7 +787,7 @@ class ASBSModule:
                 'predict_drift_fn': self.sde.drift,
             }
             
-            if self.current_epoch > 0:
+            if self.current_epoch > 0 and all_ranks_agree(self.fabric, len(self.adjoint_buffer) > 0):
                 dataloader = DataLoader(
                     self.adjoint_buffer,
                     batch_size=self.cfg.train_batch_size,
@@ -847,8 +862,12 @@ class ASBSModule:
                 wandb.run.summary[f"final/{key}"] = value
             wandb.run.summary["final/epoch"] = int(self.current_epoch)
             wandb.run.summary["final/global_step"] = int(self.global_step)
-            
 
+
+        # Rank 0 writes the best checkpoints; all ranks evaluate them and then
+        # restore the final weights.
+        self.fabric.barrier()
+        final_state = deepcopy(self.sde.state_dict())
         for name in self.ckpts.keys():
             ckpt_path = Path(self.checkpoint_directory) / f"{name}_best.pt"
             ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
@@ -898,9 +917,11 @@ class ASBSModule:
                 wandb.run.summary[f"best_{name}/value"] = float(best_val)
                 
             # ===== checkpoint 削除 =====
+            self.fabric.barrier()  # every rank has loaded the checkpoint
             if self.fabric.global_rank == 0 and not self.cfg.keep_best_checkpoints:
                 ckpt_path.unlink(missing_ok=True)
-        
+        self.sde.load_state_dict(final_state)
+
         wandb.finish()
 
 @hydra.main(version_base=None, config_path="../config", config_name="train")

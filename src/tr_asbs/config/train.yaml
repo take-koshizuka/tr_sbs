@@ -80,6 +80,9 @@ corrector_target_clip_val: null
 # every save_checkpoint_interval_epoch epochs), e.g. to resume from an earlier
 # stage of training.
 keep_periodic_checkpoints: false
+# train_asbs: corrector matching at t = T only ("last", as in Liu et al., 2025)
+# or, in addition, at a random time t ("full").
+corrector_matching_mode: last
 bc_loss_weight: legacy
 fc_loss_mode: cross_entropy
 fc_loss_weight: legacy

@@ -168,12 +168,12 @@ class AlanineDipeptideEnergyIC(BaseEnergy):
         calibration_bundle_path=None,
         chart_key="current",
         energy_mode="regularized",
-        chirality_filter="dihedral",
+        chirality_filter="signed_volume",
     ):
         """chirality_filter selects how filter_samples recognizes the L-form:
-        "dihedral" (default) by the dihedral-difference rule of filter_chirality,
-        "signed_volume" by the sign of the signed volume at C-alpha
-        (signed_volume_ca), which is the same for all reference samples."""
+        "signed_volume" (default) by the sign of the signed volume at C-alpha
+        (signed_volume_ca), which is the same for all reference samples,
+        "dihedral" by the dihedral-difference rule of filter_chirality."""
         # Matches LennardJonesEnergy signature
         if dim not in (60, 66):
             raise ValueError("ALDP has 60 internal or 66 Cartesian coordinates")

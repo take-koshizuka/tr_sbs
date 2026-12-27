@@ -34,7 +34,12 @@ from tr_asbs.utils.gradient_clip import clip_gradients_with_overflow_fallback
 from tr_asbs.data.buffer import BatchBuffer
 from tr_asbs.utils.eval_logweight import compute_raw_path_ess, compute_reverse_ess, normalize_log_weights
 from tr_asbs.utils.helper import Checkpointer, CheckpointConfig, JointMetricDivergenceStopper
-from tr_asbs.utils.stability import all_ranks_finite, clip_per_sample_norm
+from tr_asbs.utils.stability import (
+    all_ranks_agree,
+    all_ranks_finite,
+    all_ranks_have_samples,
+    clip_per_sample_norm,
+)
 
 import time
 import torch._dynamo
@@ -412,7 +417,7 @@ class GammaASBSModule:
             name_safe = name.replace("/", "_")
             self.ckpts[name_safe] = Checkpointer(
                 CheckpointConfig(
-                    enable=True,
+                    enable=self.fabric.global_rank == 0,  # all ranks share the directory
                     checkpoint_dir=self.checkpoint_directory,
                     filename_fmt="{tag}.pt",
                     mode=str(self.cfg.monitor_modes.get(name, "min")),
@@ -761,9 +766,11 @@ class GammaASBSModule:
                 }
             buffer.extend(**populate_data)
 
-        # Log the buffer statistics
+        # Log the buffer statistics, which need samples on every rank (they are
+        # reduced across ranks)
         # Log buffer median energy
-        if self.global_step % self.cfg.log_loss_interval_step == 0:
+        buffers_nonempty = all_ranks_agree(self.fabric, len(buffer) > 0)
+        if buffers_nonempty and self.global_step % self.cfg.log_loss_interval_step == 0:
 
             if self.cfg.log_buffer_energy:
                 median_energy = torch.as_tensor(buffer.storage["energy"]).median()
@@ -918,6 +925,9 @@ class GammaASBSModule:
             dataset = self.adjoint_buffer
         elif current_task == "corrector_matching":
             dataset = self.corrector_buffer
+        # No batches on any rank if a buffer is empty (e.g. after filtering)
+        if not all_ranks_have_samples(self.fabric, dataset, self.current_epoch):
+            return []
         # Create a sampler for the dataset
         # NOTE: Not using distributed sampler for now, since we have a separate buffer
         # for each process
@@ -1678,6 +1688,7 @@ class GammaASBSModule:
             report["selections"]["final"] = evaluate_loaded_state(
                 "final", final_epoch, None, None
             )
+            self.fabric.barrier()  # rank 0 writes the best checkpoints
             for name in self.ckpts.keys():
                 ckpt_path = Path(self.checkpoint_directory) / f"{name}_best.pt"
                 if not ckpt_path.is_file():
@@ -1698,6 +1709,7 @@ class GammaASBSModule:
                     monitor_metric=name.replace("_", "/", 1),
                     online_value=float(status["value"]),
                 )
+                self.fabric.barrier()  # every rank has loaded the checkpoint
                 if self.fabric.global_rank == 0 and not self.cfg.keep_best_checkpoints:
                     ckpt_path.unlink(missing_ok=True)
         finally:

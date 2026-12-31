@@ -34,6 +34,12 @@ from tr_asbs.utils.gradient_clip import clip_gradients_with_overflow_fallback
 from tr_asbs.data.buffer import BatchBuffer
 from tr_asbs.utils.eval_logweight import compute_raw_path_ess, compute_reverse_ess, normalize_log_weights
 from tr_asbs.utils.helper import Checkpointer, CheckpointConfig, JointMetricDivergenceStopper
+from tr_asbs.utils.stability import (
+    all_ranks_agree,
+    all_ranks_finite,
+    all_ranks_have_samples,
+    clip_per_sample_norm,
+)
 
 import time
 import torch._dynamo
@@ -224,6 +230,8 @@ class GammaASBSModule:
             fabric_overrides["strategy"] = DDPStrategy(find_unused_parameters=True)
         self.fabric = hydra.utils.instantiate(cfg.fabric, **fabric_overrides)
         self.fabric.launch()
+        # the random part of group_id differs between processes; all use rank 0's
+        self.group_id = self.fabric.broadcast(self.group_id, src=0)
         self.rank_seed = cfg.seed ^ self.fabric.global_rank
         seed_everything(self.rank_seed, workers=False)
 
@@ -249,6 +257,8 @@ class GammaASBSModule:
             
             # Process and integration
             self.source = hydra.utils.instantiate(cfg.source, device=self.fabric.device)
+            if hasattr(self.source, "setup"):  # e.g. tr_asbs.process.torsion_prior
+                self.source.setup(self.potential)
             self.base_sde = hydra.utils.instantiate(cfg.base_sde, is_mean_free=self.potential.is_mean_free)
             for model in (self.controller, self.corrector):
                 for module in list(model.modules()):
@@ -407,7 +417,7 @@ class GammaASBSModule:
             name_safe = name.replace("/", "_")
             self.ckpts[name_safe] = Checkpointer(
                 CheckpointConfig(
-                    enable=True,
+                    enable=self.fabric.global_rank == 0,  # all ranks share the directory
                     checkpoint_dir=self.checkpoint_directory,
                     filename_fmt="{tag}.pt",
                     mode=str(self.cfg.monitor_modes.get(name, "min")),
@@ -611,6 +621,23 @@ class GammaASBSModule:
     # Buffer and dataloader management
     ############################################################################
     @torch.no_grad()
+    def _filter_populate_data(self, populate_data: dict) -> dict:
+        """Drop the samples of a batch that do not enter the buffers: with
+        filter_buffer_samples, those rejected by the potential's filter_samples
+        (alanine dipeptide: wrong chirality); with buffer_energy_max, those with a
+        non-finite energy or an energy above this value. The log-weights of the
+        dual problem of gamma are collected separately and not filtered."""
+        if getattr(self.cfg, "filter_buffer_samples", False):
+            keep = self.potential.filter_samples(populate_data["data_1"].to(self.fabric.device))
+            populate_data = {k: v[keep.to(v.device)] for k, v in populate_data.items()}
+        energy_max = getattr(self.cfg, "buffer_energy_max", None)
+        if energy_max is not None and populate_data["data_1"].shape[0] > 0:
+            energy = self.potential.eval(populate_data["data_1"].to(self.fabric.device)).reshape(-1)
+            keep = torch.isfinite(energy) & (energy <= energy_max)
+            populate_data = {k: v[keep.to(v.device)] for k, v in populate_data.items()}
+        return populate_data
+
+    @torch.no_grad()
     def populate_buffer_adjoint_matching(self):
         """Populate the buffer with data from the controlled SDE integration and log the
         buffer size if the next task is adjoint matching."""
@@ -731,6 +758,7 @@ class GammaASBSModule:
                     gradient = self.potential.grad_E(integral_results["data_1"])
                     populate_data["grad_norm"] = gradient.reshape(gradient.shape[0], -1).norm(dim=-1).detach().cpu()
 
+            populate_data = self._filter_populate_data(populate_data)
             if self.adjoint_buffer_duplicates > 1:
                 populate_data = {
                     k: v.repeat(self.adjoint_buffer_duplicates, *([1] * (v.dim() - 1)))
@@ -738,9 +766,11 @@ class GammaASBSModule:
                 }
             buffer.extend(**populate_data)
 
-        # Log the buffer statistics
+        # Log the buffer statistics, which need samples on every rank (they are
+        # reduced across ranks)
         # Log buffer median energy
-        if self.global_step % self.cfg.log_loss_interval_step == 0:
+        buffers_nonempty = all_ranks_agree(self.fabric, len(buffer) > 0)
+        if buffers_nonempty and self.global_step % self.cfg.log_loss_interval_step == 0:
 
             if self.cfg.log_buffer_energy:
                 median_energy = torch.as_tensor(buffer.storage["energy"]).median()
@@ -827,7 +857,7 @@ class GammaASBSModule:
                 "data_0": data_0.detach().cpu(),
                 "data_1": data_1.detach().cpu(),
             }
-            buffer.extend(**populate_data)
+            buffer.extend(**self._filter_populate_data(populate_data))
         
         if self.global_step % self.cfg.log_loss_interval_step == 0:
             self.fabric.log(
@@ -895,6 +925,9 @@ class GammaASBSModule:
             dataset = self.adjoint_buffer
         elif current_task == "corrector_matching":
             dataset = self.corrector_buffer
+        # No batches on any rank if a buffer is empty (e.g. after filtering)
+        if not all_ranks_have_samples(self.fabric, dataset, self.current_epoch):
+            return []
         # Create a sampler for the dataset
         # NOTE: Not using distributed sampler for now, since we have a separate buffer
         # for each process
@@ -948,7 +981,7 @@ class GammaASBSModule:
                 raise RuntimeError("Scaled LV backward requires FP32 parameters")
             self.fc_backward_statistics["attempts"] += 1
         
-        if not torch.isfinite(loss):
+        if not all_ranks_finite(self.fabric, loss):
             if scaled_controller:
                 self.fc_backward_statistics["loss_nonfinite"] += 1
             return False
@@ -1147,6 +1180,9 @@ class GammaASBSModule:
         loss = log_weight.var(unbiased=True)
         return dict(loss=loss, log_weight_mean=log_weight.mean().detach().cpu())
 
+    def _clip_corrector_target(self, target: torch.Tensor) -> torch.Tensor:
+        return clip_per_sample_norm(target, getattr(self.cfg, "corrector_target_clip_val", None))
+
     def corrector_matching_step(self, batch) -> torch.Tensor:
         """Perform a single step of the corrector matching and return the loss.
         Equation 15 in the ASBS paper.
@@ -1173,8 +1209,12 @@ class GammaASBSModule:
         h_t, h_1 = h_all.split(batch_size, dim=0)
 
         # score は従来どおり（必要ならこれも concat で1回にできる）
-        score_t = self.base_sde.cond_score_t0(time=time, data_0=data_0, data_t=data_t)
-        score_1 = self.base_sde.cond_score_t0(time=time_1, data_0=data_0, data_t=data_1)
+        score_t = self._clip_corrector_target(
+            self.base_sde.cond_score_t0(time=time, data_0=data_0, data_t=data_t)
+        )
+        score_1 = self._clip_corrector_target(
+            self.base_sde.cond_score_t0(time=time_1, data_0=data_0, data_t=data_1)
+        )
 
         if self.corrector_gamma_mode != "none":
             # Trust-region-damp the corrector's own target: instead of
@@ -1648,6 +1688,7 @@ class GammaASBSModule:
             report["selections"]["final"] = evaluate_loaded_state(
                 "final", final_epoch, None, None
             )
+            self.fabric.barrier()  # rank 0 writes the best checkpoints
             for name in self.ckpts.keys():
                 ckpt_path = Path(self.checkpoint_directory) / f"{name}_best.pt"
                 if not ckpt_path.is_file():
@@ -1668,6 +1709,7 @@ class GammaASBSModule:
                     monitor_metric=name.replace("_", "/", 1),
                     online_value=float(status["value"]),
                 )
+                self.fabric.barrier()  # every rank has loaded the checkpoint
                 if self.fabric.global_rank == 0 and not self.cfg.keep_best_checkpoints:
                     ckpt_path.unlink(missing_ok=True)
         finally:

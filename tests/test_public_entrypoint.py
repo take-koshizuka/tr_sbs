@@ -194,6 +194,19 @@ def test_main_passes_hydra_arguments_to_the_original_entrypoint():
     assert sys.argv is original_argv
 
 
+def test_main_lets_multi_process_runs_restart_the_training_module():
+    # Lightning starts the further processes of a run with fabric.devices > 1 as
+    # `python -m <__main__.__spec__.name> <sys.argv[1:]>`.
+    main_module = sys.modules["__main__"]
+    original_spec = main_module.__spec__
+    captured = []
+    fake_runtime = SimpleNamespace(main=lambda: captured.append(main_module.__spec__.name))
+    with patch("tr_asbs.train.importlib.import_module", return_value=fake_runtime):
+        main(["--method", "asbs", "--experiment", "gmm_mode"])
+    assert captured == ["tr_asbs.experiment.train_asbs"]
+    assert main_module.__spec__ is original_spec
+
+
 def test_listing_and_dry_run_work_without_site_packages():
     # -S excludes site-packages, proving that the public inspection API does
     # not accidentally import Torch, Hydra, Lightning or molecular packages.

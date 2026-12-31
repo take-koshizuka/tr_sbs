@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import dataclass
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 import shlex
@@ -204,13 +205,18 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     # Hydra parses sys.argv inside its decorated main. Do not compose or mutate
     # its configs here: existing defaults, saved config schemas and checkpoints
-    # retain their original meaning.
-    previous_argv = sys.argv
+    # retain their original meaning. With fabric.devices > 1, Lightning starts
+    # the other processes as `python -m <__main__.__spec__.name> <sys.argv[1:]>`,
+    # so __main__ temporarily points to the training module as well.
+    main_module = sys.modules["__main__"]
+    previous_argv, previous_spec = sys.argv, getattr(main_module, "__spec__", None)
     try:
         sys.argv = [dispatch.module, *dispatch.overrides]
+        main_module.__spec__ = importlib.util.find_spec(dispatch.module)
         importlib.import_module(dispatch.module).main()
     finally:
         sys.argv = previous_argv
+        main_module.__spec__ = previous_spec
 
 
 if __name__ == "__main__":

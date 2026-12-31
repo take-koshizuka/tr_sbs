@@ -14,8 +14,8 @@ from tr_asbs.train import build_dispatch
 
 CONFIG = Path(__file__).resolve().parents[1] / "src/tr_asbs/config"
 PRESETS = ["gmm_mode", "gmm_dim", "mw5", "mw5_delta", "lj13", "lj38", "lj55",
-           "morse13_asbs", "morse13_ce_fast", "ad_ic_gamma_asbs", "ad_ic_reference",
-           "ala2_gamma_asbs_iw", "ala2_mlp_gamma_asbs_iw"]
+           "morse13_asbs", "morse13_ce_fast", "ad_ic_gamma_asbs", "ad_ic_paper",
+           "ad_ic_reference", "ala2_gamma_asbs_iw", "ala2_mlp_gamma_asbs_iw"]
 
 
 @pytest.mark.parametrize("experiment", PRESETS)

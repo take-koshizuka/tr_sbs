@@ -70,6 +70,7 @@ establish matching data.
 | LJ55 | `lj55` and variants | `data/test_split_LJ55-1000-part1.npy` for reference-distribution metrics |
 | Morse13 | `morse13_asbs`, `morse13_ce_fast`, `morse13_ce_mlp` | Uses `MorseEnergyNoGT`; no equilibrium reference is supplied |
 | Alanine IC60 | `ad_ic_gamma_asbs`, `ad_ic_reference` | `data/alanine_dipeptide/val.h5` for transform calibration and validation; separate test trajectory for final evaluation |
+| Alanine IC60, paper runs | `ad_ic_paper` | All frames of `data/alanine_dipeptide/val.h5` for transform calibration and as reference samples; see [alanine dipeptide and LJ-13 runs](aldp_lj13.md) |
 | Alanine Cartesian | `ala2_gamma_asbs_iw`, `ala2_mlp_gamma_asbs_iw` | `md_data/ala2/ala2_ref.pdb`, `md_data/ala2/ala2_0.1ns.pdb`, and `data/val_split_AD.h5`; `molecular` + `chem` |
 
 The LJ13/LJ55 reference arrays and Cartesian alanine assets are not distributed
@@ -125,7 +126,9 @@ their calibration banks and results must not be mixed.
 (stride 100, offset 0), and 4,096 reference frames from a disjoint range
 (stride 100, offset 500,000). Retain these ranges or explicitly record a changed
 protocol. Keep `test.h5` for frozen final evaluation rather than transform
-calibration or hyperparameter selection.
+calibration or hyperparameter selection. `ad_ic_paper` reproduces the
+protocol of the paper's runs instead, which used all 10^6 frames of `val.h5`
+for both calibration and reference.
 
 `ad_ic_reference` adds a smooth coordinate chart and modular reference/solver
 configuration. The retained chart/reference diagnostics establish pipeline

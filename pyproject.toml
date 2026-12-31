@@ -28,6 +28,7 @@ molecular = [
     "mpiplus",
     "netcdf4>=1.7.3",
     "normflows>=1.7.3",
+    "numba>=0.62.1",
     "openmm>=8.4.0",
     "openmmtools",
     "pymbar>=4.0.3",
